@@ -1,0 +1,713 @@
+﻿# SFMOnlineTask (联机任务模组) - v2 任务项目
+# 参考 Manaka's Challenge v0.2 的任务框架：真实 RP 奖励 + 连击真实惩罚。
+# 联机玩法（依赖 SFMOnline + v2 任务插件），派单对象任意、可派给自己：
+#   派任务 → 选玩家（任何玩家，含自己，按钮显示昵称）→ 选任务类型 → 发送派单请求
+#   随机派人 → 天选之人抽签 → 选任务类型
+#   战绩 → 查看累计完成/失败/RP/连击/解锁状态（存档持久化）
+#   接取任务 → 收到派单（含自己派给自己的）→ 同意/拒绝 → 同意后在本地执行
+#   执行方完成得真实 RP(AddCurrentEarnRP)；失败按连击吃真实惩罚；结果回报发起者
+#   自派不联网：C# 直接进本地待处理队列，走同样的同意/拒绝 → 执行 → 回报流程
+#   完成任务时向全房间公告（ext_announce，远端自动弹 toast）
+# 任务 UI 用 v2：CreateMessengerChat(派单/接取) + CreateMissionPanel(任务/惩罚面板)。
+# 联机通过 C# 插件(SFMOnlineTask.dll)桥接 SFMOnline（players/name/connected/announce/
+# pending/result/report）。
+#
+# 重要：游戏效果一律用 v2 引擎原生函数（与 MC v0.2 相同），不要走 SfmExtScore：
+#   奖励   = AddCurrentEarnRP(r)   写游戏本体 CurrentEarnThisTimeRp，真实到账
+#   兴奋度 = GetEcstasy()          读游戏本体 PlayerEcstasy
+#   惩罚   = SetVibrator / EquipAdultToy / UnequipCosplay / LockHandcuffs /
+#            SetPlayerPosition / ShowBlackscreen
+#
+# 引擎要点（踩坑记录，与 origcode 核对过）：
+# - 事件全走"顶层变量 + 监听器 + 标签函数"，监听器对顶层已存在的变量赋值会写回
+#   根作用域（MC v0.2 即此模式）；新变量才困在监听器本地作用域。
+# - 点击统一在 do_click 分发（按 et_menu 区分菜单层），避免多个消费者抢 chat.Clicked()。
+# - 线程对象没有 Stop()；停监听器用 Destroy()。互斥分支必须写 else，否则穿透。
+enableLog = true
+
+# ---------- 存档字段默认值 ----------
+if _save.et_t1_done == null
+    _save.et_t1_done = 0
+if _save.et_t1_fail == null
+    _save.et_t1_fail = 0
+if _save.et_tier2 == null
+    _save.et_tier2 = false
+if _save.et_streak == null
+    _save.et_streak = 0
+if _save.et_punish_tier == null
+    _save.et_punish_tier = 0
+if _save.et_blind_end == null
+    _save.et_blind_end = 0
+if _save.et_grace == null
+    _save.et_grace = 0
+if _save.et_cuff_end == null
+    _save.et_cuff_end = 0
+if _save.et_vibe_target == null
+    _save.et_vibe_target = 0
+if _save.et_vibe_end == null
+    _save.et_vibe_end = 0
+if _save.et_vibe_applied == null
+    _save.et_vibe_applied = 0
+if _save.et_orgasm_limit_end == null
+    _save.et_orgasm_limit_end = 0
+if _save.et_force == null
+    _save.et_force = false
+if _save.et_prev_orgasm == null
+    _save.et_prev_orgasm = false
+if _save.et_done_total == null
+    _save.et_done_total = 0
+if _save.et_fail_total == null
+    _save.et_fail_total = 0
+if _save.et_rp_total == null
+    _save.et_rp_total = 0
+
+# ---------- UI / 条件对象 ----------
+chat = CreateMessengerChat("神秘委托", iconcolor = Color(0.4,0.2,0.9), icontext = "委托", icontextcolor = Color(1,1,1))
+subtitles = CreateText()
+subtitles.SetSize(50)
+subtitles.SetAnchor(0.5, 0.4)
+subtitles.SetFace(dilate=0.2)
+subtitles.SetOutline(width=0.2)
+subtitles.SetFrontLayer(true)
+tp = CreateMissionPanel()
+tp.SetVisible(false)
+tp.SetGaugeVisible(false)
+ep = CreateMissionPanel()
+ep.SetVisible(false)
+ep.SetGaugeVisible(false)
+et_no_handcuffs = CreateCondition("NoHandcuffs")
+et_exposed_upper = CreateCondition("[Exposed_Upper]")
+et_cond_cuff_obj = CreateCondition("[HandcuffsObject]")
+et_cond_own_cuff = CreateCondition("[OwnsAdultToy_Handcuff]")
+et_cond_own_mask = CreateCondition("[OwnsAdultToy_EyeMask, !Blindfolded]")
+et_cond_blind = CreateCondition("[Blindfolded]")
+et_cond_kuri = CreateCondition("[AdultToy_KuriRotor]")
+et_cond_own_kuri = CreateCondition("[OwnsAdultToy_KuriRotor, !AdultToy_KuriRotor]")
+et_cond_tit = CreateCondition("[AdultToy_TitRotor]")
+et_cond_own_tit = CreateCondition("[OwnsAdultToy_TitRotor, !AdultToy_TitRotor]")
+
+# ---------- 任务池（用于难度分级与解锁判定） ----------
+et_pool2 = CreateList("kuri", "chikubi", "crawl", "handcuff", "ecs", "orgasm")
+
+# ---------- 任务状态（根作用域，监听器/标签函数共享读写） ----------
+task_end = 0
+task_key = ""
+task_name = ""
+task_type = 0
+task_tier = 1
+task_dur = 0
+task_progress = 0
+task_fail_left = 20
+task_orgasm = false
+task_cond = CreateCondition("")
+task_from = ""
+et_menu = "main"
+et_assign_target = ""
+reqfrom = ""
+reqtype = ""
+reqtext = ""
+
+mainthread = CreateThread("main")
+
+main:
+    thread = _this
+    clk = CreateListener("on_click")
+    pl = CreateListener("poll")
+    tsk = CreateListener("on_task")
+    hou = CreateListener("on_house")
+    show_menu()
+    thread.Goto("park")
+
+    park:
+        thread.Goto("park")
+
+    # ---------- Messenger 点击（统一入口，按 et_menu 分发） ----------
+    on_click:
+        c = chat.Clicked()
+        if c != null
+            do_click(c)
+
+    # ---------- 联机桥接轮询（收到派单 / 派单回复） ----------
+    poll:
+        req = exampletask_pending()
+        if req != null
+            if task_end > 0
+                exampletask_send_response(req["from"], req["type"], 0)
+                say_sys("正忙，已自动拒绝来自 " + exampletask_name(req["from"]) + " 的派单。")
+            else
+                chat.Add("收到来自 " + exampletask_name(req["from"]) + " 的派单：" + req["text"], "Left", user="系统", silent=true)
+                chat.SetButtons("同意", "拒绝", ids=CreateList("ok", "no"))
+                et_menu = "ask"
+                reqfrom = req["from"]
+                reqtype = req["type"]
+                reqtext = req["text"]
+        else
+            res = exampletask_result()
+            if res != null
+                if res["ok"] == "1"
+                    say_sys("派单回复：" + exampletask_name(res["from"]) + " 已同意/完成任务（RP 已在其本地到账）")
+                else
+                    say_sys("派单回复：" + exampletask_name(res["from"]) + " 拒绝/未完成该任务")
+                show_menu()
+
+    # ---------- 每帧任务推进 ----------
+    on_task:
+        if task_end > 0
+            task_tick()
+
+    # ---------- 每帧家务：惩罚计时/震动级别/高潮检测/惩罚面板 ----------
+    on_house:
+        house_tick()
+
+# ============================================================
+# 标签函数（顶层定义，监听器与线程均可调用）
+# ============================================================
+
+master_say:
+    text = _args[0]
+    dur = _args[1]
+    if dur == null
+        dur = 3
+    subtitles.Add(text="委托人：" + text, delay=0.3, fadein=0, duration=dur, fadeout=0.5)
+    chat.Add(text, "Left", user="神秘委托人", silent=true)
+
+say_sys:
+    chat.Add(_args[0], "Left", user="系统", silent=true)
+
+show_menu:
+    et_menu = "main"
+    if task_end > 0
+        chat.SetButtons("放弃任务", ids=CreateList("giveup"))
+    else
+        chat.SetButtons("派任务", "随机派人", "战绩", ids=CreateList("assign", "random", "stats"))
+        tp.SetVisible(true)
+        tp.SetGaugeVisible(false)
+        if exampletask_connected() > 0
+            tp.SetText("神秘委托 · 联机中 · 派单/随机派人/战绩")
+        else
+            tp.SetText("神秘委托 · 未联机 · 可派给自己")
+
+show_type_menu:
+    chat.SetButtons("保持兴奋", "爬行", "铐墙上", "自慰到高潮", "玩弄阴蒂", "返回", ids=CreateList("ecs", "crawl", "handcuff", "orgasm", "kuri", "back"))
+    et_menu = "type"
+
+show_stats:
+    t2 = "未解锁（完成 3 次简单任务或失败 1 次后解锁）"
+    if _save.et_tier2
+        t2 = "已解锁"
+    chat.Add("== 战绩 ==\n完成任务：" + _save.et_done_total + " 次\n任务失败：" + _save.et_fail_total + " 次\n累计奖励：" + _save.et_rp_total + " RP\n当前连击：" + _save.et_streak + "\n进阶任务：" + t2, "Left", user="系统", silent=true)
+
+do_click:
+    id = _args[0]
+    if et_menu == "main"
+        if id == "assign"
+            if task_end > 0
+                master_say("先把手上的任务做完再派单~")
+            else
+                pl = exampletask_players()
+                if pl == null
+                    master_say("拿不到玩家列表~SFMOnline 未就绪或未联机（单机可等待重试）")
+                else
+                    chat.Add("选择目标玩家（可含自己）：", "Left", user="系统", silent=true)
+                    chat.SetButtons(pl["captions"], ids=pl["ids"])
+                    et_menu = "player"
+        if id == "random"
+            if task_end > 0
+                master_say("先把手上的任务做完再派单~")
+            else
+                pl = exampletask_players()
+                if pl == null
+                    master_say("拿不到玩家列表~SFMOnline 未就绪或未联机（单机可等待重试）")
+                else
+                    et_assign_target = pl["ids"][RandomInt(0, pl["ids"].Count())]
+                    chat.Add("天选之人：" + exampletask_name(et_assign_target) + "，选类型：", "Left", user="系统", silent=true)
+                    show_type_menu()
+        if id == "stats"
+            show_stats()
+        if id == "giveup"
+            task_giveup()
+    elseif et_menu == "player"
+        if id == "back"
+            show_menu()
+        else
+            et_assign_target = id
+            chat.Add("向 " + exampletask_name(id) + " 派任务，选类型：", "Left", user="系统", silent=true)
+            show_type_menu()
+    elseif et_menu == "type"
+        if id == "back"
+            show_menu()
+        else
+            exampletask_send_request(et_assign_target, id, task_type_name(id))
+            chat.Add("已向 " + exampletask_name(et_assign_target) + " 发送派单，等待回应...", "Left", user="系统", silent=true)
+            show_menu()
+    elseif et_menu == "ask"
+        chat.SetButtons()
+        if id == "ok"
+            task_start_key(reqtype, reqfrom)
+            if _result == 1
+                exampletask_send_response(reqfrom, reqtype, 1)
+                chat.Add("你已同意任务，开始执行！", "Left", user="系统", silent=true)
+            else
+                exampletask_send_response(reqfrom, reqtype, 0)
+            show_menu()
+        if id == "no"
+            exampletask_send_response(reqfrom, reqtype, 0)
+            chat.Add("你已拒绝任务。", "Left", user="系统", silent=true)
+            show_menu()
+
+task_type_name:
+    k = _args[0]
+    if k == "tebura"
+        _result = "手遮胸"
+    elseif k == "dogeza"
+        _result = "土下座"
+    elseif k == "hipshake"
+        _result = "扭动屁股"
+    elseif k == "ganimata"
+        _result = "扭动腰部"
+    elseif k == "dogtintin"
+        _result = "丁丁"
+    elseif k == "ibalance"
+        _result = "I字劈叉平衡"
+    elseif k == "kuri"
+        _result = "玩弄阴蒂"
+    elseif k == "chikubi"
+        _result = "玩弄乳头"
+    elseif k == "crawl"
+        _result = "爬行"
+    elseif k == "handcuff"
+        _result = "铐在墙/栏杆上"
+    elseif k == "ecs"
+        _result = "保持兴奋度达标"
+    elseif k == "orgasm"
+        _result = "自慰到高潮"
+    else
+        _result = k
+
+# 接取别人派来的任务。成功开始 _result=1；被拒（忙/未解锁/未知类型）_result=0
+task_start_key:
+    key = _args[0]
+    from = _args[1]
+    _result = 0
+    if task_end > 0
+        say_sys("已有任务进行中。")
+        return
+    # 难度分级：T2 类型需解锁（完成 3 次 T1 或失败 1 次）
+    task_tier = 1
+    i = 0
+    while i < et_pool2.Count()
+        if et_pool2[i] == key
+            task_tier = 2
+        i = i + 1
+    if task_tier == 2
+        if _save.et_tier2 == false
+            master_say("这类任务还没解锁~先完成几次简单任务再说")
+            return
+    task_key = key
+    task_from = from
+    task_type = 0
+    task_progress = 0
+    task_fail_left = 20
+    task_orgasm = false
+    UnlockHandcuffs()
+    if key == "tebura"
+        task_cond = CreateCondition("[Action_Tebura]")
+        task_dur = 30
+        task_name = "手遮胸"
+    elseif key == "dogeza"
+        task_cond = CreateCondition("[Action_Dogeza]")
+        task_dur = 15
+        task_name = "土下座"
+    elseif key == "hipshake"
+        task_cond = CreateCondition("[Action_HipShake]")
+        task_dur = 15
+        task_name = "扭动屁股"
+    elseif key == "ganimata"
+        task_cond = CreateCondition("[Action_GanimataKoshiHeko]")
+        task_dur = 15
+        task_name = "扭动腰部"
+    elseif key == "dogtintin"
+        task_cond = CreateCondition("[Action_DogTintin]")
+        task_dur = 15
+        task_name = "丁丁"
+    elseif key == "ibalance"
+        task_cond = CreateCondition("[Action_IBalance]")
+        task_dur = 15
+        task_name = "I字劈叉平衡"
+    elseif key == "kuri"
+        task_cond = CreateCondition("[Action_OnaniArmKuri]")
+        task_dur = 30
+        task_name = "玩弄阴蒂"
+    elseif key == "chikubi"
+        task_cond = CreateCondition("[Action_ChikubiRotate]")
+        task_dur = 30
+        task_name = "玩弄乳头"
+    elseif key == "crawl"
+        task_cond = CreateCondition("Crouching")
+        task_dur = 60
+        task_name = "爬行"
+    elseif key == "handcuff"
+        task_type = 8
+        task_dur = 60
+        task_name = "铐在墙/栏杆上"
+        if et_cond_own_cuff.Check() == false
+            AddItemCount("Handcuff", 1)
+    elseif key == "ecs"
+        task_type = 10
+        task_dur = _settings.et_hold
+        task_name = "保持兴奋度>=" + Floor(_settings.et_ecstasy * 100) + "%"
+    elseif key == "orgasm"
+        task_type = 9
+        task_cond = CreateCondition("[Action_OnaniNormal]")
+        task_dur = 0
+        task_name = "自慰到高潮"
+    else
+        say_sys("未知任务类型：" + key)
+        return
+    task_end = 1
+    chat.SetButtons("放弃任务", ids=CreateList("giveup"))
+    et_menu = "task"
+    tp.SetVisible(true)
+    tp.SetGaugeVisible(true)
+    tp.SetGaugeProgress(0)
+    if task_type == 9
+        master_say("来自 " + exampletask_name(from) + " 的委托：" + task_name + "~高潮了才算完")
+    elseif task_type == 8
+        master_say("来自 " + exampletask_name(from) + " 的委托：找个墙或栏杆把自己铐上~铐满 " + task_dur + " 秒")
+    elseif task_type == 10
+        master_say("来自 " + exampletask_name(from) + " 的委托：" + task_name + "并保持 " + task_dur + " 秒")
+    else
+        master_say("来自 " + exampletask_name(from) + " 的委托：保持" + task_name + " " + task_dur + " 秒~20 秒内开始")
+    _result = 1
+
+task_tick:
+    if task_end <= 0
+        return
+    if task_type == 9 && task_orgasm
+        task_finish()
+        return
+    doing = false
+    if task_type == 8
+        if et_cond_cuff_obj.Check()
+            doing = true
+    elseif task_type == 10
+        ecs = GetEcstasy()
+        if ecs != null && ecs >= _settings.et_ecstasy
+            doing = true
+    else
+        if task_cond.Check()
+            doing = true
+    if doing
+        if task_type == 9
+            task_orgasm = task_orgasm || _state.Orgasm
+            tp.SetGaugeProgress(1)
+            tp.SetText("任务：" + task_name + "\n自慰中~高潮即完成")
+            if task_orgasm
+                task_finish()
+                return
+        elseif task_type == 10
+            task_progress = task_progress + _timediff
+            tp.SetGaugeProgress(task_progress / task_dur)
+            tp.SetText("任务：" + task_name + "\n进度：" + Trunc(task_progress) + "/" + task_dur + " 秒")
+            if task_progress >= task_dur
+                task_finish()
+                return
+        else
+            task_progress = task_progress + _timediff
+            tp.SetGaugeProgress(task_progress / task_dur)
+            tp.SetText("任务：保持" + task_name + "\n进度：" + Trunc(task_progress) + "/" + task_dur + " 秒")
+            if task_progress >= task_dur
+                task_finish()
+                return
+    else
+        task_fail_left = task_fail_left - _timediff
+        tp.SetGaugeProgress((20 - task_fail_left) / 20)
+        if task_type == 9
+            tp.SetText("任务：" + task_name + "\n" + Trunc(task_fail_left) + " 秒内开始（开始后倒计时暂停）")
+        elseif task_type == 10
+            tp.SetText("任务：" + task_name + "\n" + Trunc(task_fail_left) + " 秒内达标（达标后倒计时暂停）")
+        else
+            tp.SetText("任务：保持" + task_name + "\n进度：" + Trunc(task_progress) + "/" + task_dur + " 秒（已暂停）\n剩余开始时间：" + Trunc(task_fail_left) + " 秒")
+        if task_fail_left <= 0
+            task_fail()
+
+task_finish:
+    r = RandomInt(300, 451)
+    AddCurrentEarnRP(r)
+    _save.et_streak = 0
+    _save.et_done_total = _save.et_done_total + 1
+    _save.et_rp_total = _save.et_rp_total + r
+    if task_tier == 1
+        _save.et_t1_done = _save.et_t1_done + 1
+    check_tier_unlock()
+    exampletask_report(task_from, task_key, 1)
+    say_sys("已完成 " + exampletask_name(task_from) + " 派来的任务，已回报")
+    master_say("任务完成~真乖，给你 " + r + " RP")
+    exampletask_announce(exampletask_name(task_from) + " 派的任务「" + task_name + "」完成，+" + r + " RP")
+    task_close()
+    show_menu()
+
+task_fail:
+    if task_tier == 1
+        _save.et_t1_fail = _save.et_t1_fail + 1
+    _save.et_fail_total = _save.et_fail_total + 1
+    check_tier_unlock()
+    _save.et_streak = _save.et_streak + 1
+    exampletask_report(task_from, task_key, 0)
+    say_sys("任务失败，已回报 " + exampletask_name(task_from))
+    master_say("这都做不到？~等着受罚吧")
+    task_close()
+    punish_by_streak()
+    show_menu()
+
+task_giveup:
+    if task_from != ""
+        exampletask_report(task_from, task_key, 0)
+    master_say("放弃了？这次不罚你，下次可没这么好说话")
+    task_close()
+    show_menu()
+
+task_close:
+    task_end = 0
+    task_orgasm = false
+    UnlockHandcuffs()
+    tp.SetVisible(false)
+
+check_tier_unlock:
+    if _save.et_tier2
+        return
+    if _save.et_t1_done >= 3 || _save.et_t1_fail >= 1
+        _save.et_tier2 = true
+        master_say("看来你有点本事~现在能接别人派来的进阶任务了")
+
+punish_by_streak:
+    s = _save.et_streak
+    if s >= 3
+        do_tier3_punish()
+    elseif s == 2
+        do_tier2_punish()
+    else
+        do_tier1_punish()
+
+do_tier1_punish:
+    strip_random()
+    _save.et_punish_tier = 1
+    _save.et_orgasm_limit_end = 0
+    _save.et_force = false
+    pool = CreateList()
+    pool.Insert("blindfold")
+    pool.Insert("force")
+    pool.Insert("vibe")
+    pool.Insert("vibe")
+    pool.Insert("orgasm_limit")
+    pick = pool[RandomInt(0, pool.Count())]
+    if pick == "blindfold"
+        if et_cond_own_mask.Check()
+            EquipAdultToy("EyeMask")
+        _save.et_blind_end = _time + 120
+        _save.et_grace = _time + 3
+        master_say("眼罩戴上~两分钟。敢摘？后果自负")
+    elseif pick == "force"
+        _save.et_force = true
+        do_vibe(3)
+        _save.et_vibe_end = _time + 600
+        master_say("强档一直开到你高潮~停不下来的那种")
+    elseif pick == "vibe"
+        do_vibe(RandomInt(1, 3))
+        master_say("震动开着~自己好好感受")
+    else
+        do_vibe(0)
+        _save.et_orgasm_limit_end = _time + 45
+        master_say("45 秒内必须高潮一次~震动我给你关了，自己想办法")
+
+do_tier2_punish:
+    if _state.Action == "SexStandBack" || _state.Action == "SexKijoui"
+        return
+    _save.et_punish_tier = 2
+    strip_random()
+    randomPos = GetRandomPosition()
+    if randomPos == null
+        randomPos = CreateList(x=_state.Position.x + 5, y=_state.Position.y, z=_state.Position.z)
+    ShowBlackscreen(fadein=0.5, duration=2, fadeout=0.5)
+    SetPlayerPosition(x=randomPos["x"], y=randomPos["y"], z=randomPos["z"], rx=0, ry=0, rz=0, rw=1)
+    SetAction("None")
+    if et_cond_own_mask.Check()
+        EquipAdultToy("EyeMask")
+    _save.et_blind_end = _time + 60
+    _save.et_grace = _time + 3
+    if et_cond_own_cuff.Check() && et_no_handcuffs.Check()
+        EquipAdultToy("Handcuff")
+    LockHandcuffs(handcuffstype="Handcuff")
+    _save.et_cuff_end = _time + 60
+    master_say("眼前一黑~被扔到这儿了。眼罩手铐戴上，反省一分钟")
+
+do_tier3_punish:
+    if _state.Action == "SexStandBack" || _state.Action == "SexKijoui"
+        return
+    _save.et_punish_tier = 3
+    ShowBlackscreen(fadein=0.5, duration=2, fadeout=0.5)
+    do_nude()
+    EquipCosplay("m_cosplay_general_upper_kubiwa")
+    EquipCosplay("m_cosplay_general_upper_harness")
+    EquipCosplay("m_cosplay_general_upper_nip_piasu")
+    EquipCosplay("m_cosplay_general_head_kuchikase")
+    EquipCosplay("m_cosplay_general_leg_stocking")
+    EquipCosplay("m_cosplay_general_leg_stocking_pin_heel")
+    EquipCosplay("m_cosplay_general_genital_rubbit_tail")
+    EquipCosplay("m_cosplay_bunny_ear")
+    EquipCosplay("m_cosplay_bunny_harness_under")
+    if et_cond_own_kuri.Check()
+        EquipAdultToy("KuriRotor")
+    if et_cond_own_tit.Check()
+        EquipAdultToy("TitRotor")
+    if et_cond_own_cuff.Check() && et_no_handcuffs.Check()
+        EquipAdultToy("Handcuff")
+    LockHandcuffs(handcuffstype="TimerHandcuff", attachtoobject=true, duration=120)
+    _save.et_cuff_end = _time + 120
+    if et_cond_own_mask.Check()
+        EquipAdultToy("EyeMask")
+    _save.et_blind_end = _time + 120
+    _save.et_grace = _time + 3
+    do_vibe(3)
+    _save.et_vibe_end = _time + 150
+    master_say("三次不听话~就让所有人都看看你这副样子。铐在原地反省 2 分钟")
+
+strip_random:
+    if _state.Action == "SexStandBack" || _state.Action == "SexKijoui"
+        return
+    l = _state.Cosplay
+    if l.Count() > 0
+        item = l[RandomInt(0, l.Count())]
+        UnequipCosplay(item)
+        master_say("不听话~「" + item + "」没收了")
+    else
+        master_say("没衣服可剥了~下次出门多穿点")
+
+do_nude:
+    l = _state.Cosplay
+    i = l.Count()
+    while i > 0
+        i = i - 1
+        UnequipCosplay(l[i])
+
+do_vibe:
+    level = _args[0]
+    _save.et_vibe_target = level
+    if level >= 3
+        _save.et_vibe_end = _time + 15
+    else
+        _save.et_vibe_end = _time + RandomInt(30, 91)
+
+apply_vibe_level:
+    level = _args[0]
+    if level <= 0
+        SetVibrator("Off")
+    elseif level == 1
+        SetVibrator("Low")
+    elseif level == 2
+        SetVibrator("Random")
+    else
+        SetVibrator("High")
+
+house_tick:
+    # 限时高潮惩罚（45 秒内高潮一次）
+    if _save.et_orgasm_limit_end > 0
+        if _state.Orgasm && _save.et_prev_orgasm == false
+            _save.et_orgasm_limit_end = 0
+            _save.et_punish_tier = 0
+            do_vibe(1)
+            master_say("45 秒内高潮了~算你完成")
+        elseif _time > _save.et_orgasm_limit_end
+            _save.et_orgasm_limit_end = 0
+            master_say("45 秒都没高潮？升级惩罚！")
+            _save.et_streak = 2
+            do_tier2_punish()
+    # 强档震到高潮惩罚（高潮即结束）
+    if _save.et_force
+        if _state.Orgasm && _save.et_prev_orgasm == false
+            _save.et_force = false
+            _save.et_punish_tier = 0
+            do_vibe(0)
+            master_say("高潮了就结束了~这次算你走运")
+    # 眼罩到期 / 自己摘下（3 秒宽限后开始检查）
+    if _save.et_blind_end > 0
+        if _time > _save.et_blind_end
+            _save.et_blind_end = 0
+            UnequipAdultToy("EyeMask")
+            if _save.et_punish_tier == 1
+                _save.et_punish_tier = 0
+                _save.et_streak = 0
+                master_say("眼罩时间到~重见光明了")
+        else
+            if _time > _save.et_grace
+                if et_cond_blind.Check() == false
+                    if _save.et_punish_tier == 2 || _save.et_punish_tier == 3
+                        if et_cond_own_mask.Check()
+                            EquipAdultToy("EyeMask")
+                        _save.et_blind_end = _time + 60
+                        _save.et_grace = _time + 3
+                        master_say("自己摘的？再给你戴上！")
+                    elseif _save.et_punish_tier == 1
+                        _save.et_blind_end = 0
+                        _save.et_punish_tier = 0
+                        _save.et_streak = 2
+                        master_say("敢自己摘眼罩？那就来更狠的！")
+                        do_tier2_punish()
+    # 手铐到期（tier2/tier3 惩罚结束）
+    if _save.et_cuff_end > 0
+        if _time > _save.et_cuff_end
+            _save.et_cuff_end = 0
+            UnlockHandcuffs()
+            UnequipAdultToy("Handcuff")
+            UnequipAdultToy("EyeMask")
+            _save.et_blind_end = 0
+            _save.et_punish_tier = 0
+            _save.et_streak = 0
+            do_vibe(0)
+            master_say("惩罚结束~学乖了吗？")
+    # 任务中不许铐着手（任务8 除外）
+    if task_end > 0
+        if task_type != 8
+            if et_no_handcuffs.Check() == false
+                UnlockHandcuffs()
+    # 震动级别结算
+    level = _save.et_vibe_target
+    if _save.et_punish_tier == 3
+        level = 3
+    if _save.et_force
+        level = 3
+    if task_end > 0
+        if level >= 2
+            level = 1
+    if _time > _save.et_vibe_end
+        if _save.et_punish_tier != 3 && _save.et_force == false
+            level = 0
+    if level != _save.et_vibe_applied
+        _save.et_vibe_applied = level
+        apply_vibe_level(level)
+    # 惩罚面板
+    if _save.et_punish_tier == 3
+        ep.SetVisible(true)
+        ep.SetGaugeVisible(false)
+        ep.SetText("惩罚：被铐在原地\n剩余 " + Trunc(_save.et_cuff_end - _time) + " 秒\n震动强档")
+    elseif _save.et_punish_tier == 2
+        ep.SetVisible(true)
+        ep.SetGaugeVisible(false)
+        ep.SetText("惩罚：眼罩+手铐\n剩余 " + Trunc(_save.et_cuff_end - _time) + " 秒")
+    elseif _save.et_orgasm_limit_end > 0
+        ep.SetVisible(true)
+        ep.SetGaugeVisible(true)
+        ep.SetGaugeProgress((_save.et_orgasm_limit_end - _time) / 45)
+        ep.SetText("惩罚：45 秒内高潮一次\n剩余 " + Trunc(_save.et_orgasm_limit_end - _time) + " 秒\n震动已关闭")
+    elseif _save.et_force
+        ep.SetVisible(true)
+        ep.SetGaugeVisible(false)
+        ep.SetText("惩罚：强档震动到高潮\n高潮后结束")
+    elseif _save.et_blind_end > 0
+        ep.SetVisible(true)
+        ep.SetGaugeVisible(false)
+        ep.SetText("惩罚：眼罩\n剩余 " + Trunc(_save.et_blind_end - _time) + " 秒")
+    else
+        ep.SetVisible(false)
+    # 高潮边缘检测基准
+    _save.et_prev_orgasm = _state.Orgasm

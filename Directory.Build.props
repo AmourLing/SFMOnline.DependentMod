@@ -1,0 +1,13 @@
+<Project>
+  <!--
+    Directory.Build.props —— examples 解决方案的共享属性
+    定义 SFM_GAME_DIR（游戏目录），供各 csproj 的 HintPath 使用。
+    优先级：已设置的环境变量 SFM_GAME_DIR > 本文件默认值（仓库上一级目录，即游戏目录）。
+  -->
+  <PropertyGroup>
+    <SFM_GAME_DIR Condition="'$(SFM_GAME_DIR)' == ''">$(MSBuildThisFileDirectory)..\..</SFM_GAME_DIR>
+    <!-- 引用 BepInEx 核心程序集时会带入其依赖（MonoMod/LibCpp2IL 等），
+         产生 System.Net.Requests 等版本冲突告警 MSB3277，属无副作用噪音，屏蔽之。 -->
+    <NoWarn>$(NoWarn);MSB3277</NoWarn>
+  </PropertyGroup>
+</Project>

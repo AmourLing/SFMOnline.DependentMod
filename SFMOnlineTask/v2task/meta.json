@@ -1,0 +1,29 @@
+﻿{
+  "title": {
+    "En": "ExampleTask",
+    "Sc": "示例-联机任务"
+  },
+  "description": {
+    "En": "An example online cooperative quest (task pool + real RP reward + punish streak + messenger)",
+    "Sc": "联机协作任务示例：任务池 + 真实 RP 奖励 + 连击惩罚 + Messenger 派单"
+  },
+  "defaultactive": true,
+  "settings": [
+    {
+      "name": "et_hold",
+      "title": "兴奋度保持秒数",
+      "type": "Float",
+      "minvalue": 1,
+      "maxvalue": 20,
+      "default": 3
+    },
+    {
+      "name": "et_ecstasy",
+      "title": "兴奋度阈值(0-1)",
+      "type": "Float",
+      "minvalue": 0.1,
+      "maxvalue": 1,
+      "default": 0.6
+    }
+  ]
+}
