@@ -1,11 +1,11 @@
-﻿{
+{
   "title": {
-    "En": "ExampleTask",
-    "Sc": "示例-联机任务"
+    "En": "SFMOnlineTask",
+    "Sc": "联机任务"
   },
   "description": {
-    "En": "An example online cooperative quest (task pool + real RP reward + punish streak + messenger)",
-    "Sc": "联机协作任务示例：任务池 + 真实 RP 奖励 + 连击惩罚 + Messenger 派单"
+    "En": "Online task mod: assign tasks to anyone (progress report / nudge / coop / streak punish / real RP)",
+    "Sc": "联机任务：派单任意玩家（含自己）+ 进度回报 + 催促 + 一起做 + 连击惩罚 + 真实 RP"
   },
   "defaultactive": true,
   "settings": [
@@ -24,6 +24,22 @@
       "minvalue": 0.1,
       "maxvalue": 1,
       "default": 0.6
+    },
+    {
+      "name": "et_rp_min",
+      "title": "任务奖励RP下限",
+      "type": "Float",
+      "minvalue": 0,
+      "maxvalue": 100000,
+      "default": 300
+    },
+    {
+      "name": "et_rp_max",
+      "title": "任务奖励RP上限",
+      "type": "Float",
+      "minvalue": 0,
+      "maxvalue": 100000,
+      "default": 450
     }
   ]
 }

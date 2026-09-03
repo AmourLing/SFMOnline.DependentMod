@@ -17,9 +17,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$sln = Join-Path $root 'SFMOnline.Examples.sln'
-
-if (-not (Test-Path $sln)) { throw "找不到解决方案: $sln" }
+$sln = Get-ChildItem -Path $root -Filter '*.sln' | Select-Object -First 1
+if (-not $sln) { throw "my_mods 下找不到任何 .sln 解决方案" }
+$sln = $sln.FullName
 
 Write-Host "==> 编译 $sln ($Configuration) ..."
 dotnet restore $sln -m:1
@@ -31,5 +31,5 @@ if ($LASTEXITCODE -ne 0) { throw "build 失败" }
 Write-Host ""
 Write-Host "==> 编译成功，产物："
 Get-ChildItem -Path (Join-Path $root '*') -Recurse -Filter "*.dll" |
-    Where-Object { $_.FullName -match "\\bin\\$Configuration\\(?:netstandard2.1|net6.0)\\(Example(?:HideSeek|Quiz)|SFMOnlineTask)\.dll$" } |
+    Where-Object { $_.FullName -match "\\bin\\$Configuration\\(?:netstandard2\.1|net6\.0)\\(Example(?:HideSeek|Quiz)|SFMOnline(?:Task|Steal))\.dll$" } |
     ForEach-Object { Write-Host "    $($_.FullName)" }

@@ -8,6 +8,12 @@
     <RootNamespace>SFMOnlineTask</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
+    <!-- v2 任务文件嵌入 DLL：加载时自动安装到 CustomMissions2\SFMOnlineTask\，
+         这样经 SFMOnlineMods 房间同步拿到 DLL 的玩家无需再手动传 v2 文件。
+         资源名 = SFMOnlineTask.v2task.<文件名>（Plugin.cs 按前缀提取）。 -->
+    <EmbeddedResource Include="v2task\**\*.*" />
+  </ItemGroup>
+  <ItemGroup>
     <Reference Include="BepInEx.Core">
       <HintPath>$(SFM_GAME_DIR)\BepInEx\core\BepInEx.Core.dll</HintPath>
     </Reference>

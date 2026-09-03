@@ -7,3 +7,5 @@ publish
 copy.bat
 copy.py
 1.txt
+# docs/：第三方文档（v2-script-api.html 等），属于原作者，不入本仓库
+docs/

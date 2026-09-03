@@ -1,0 +1,14 @@
+# v2 任务脚本（*.code）的缩进单位是 TAB——引擎 CountIndent 只认 \t，
+# 空格缩进会导致所有子块解析为空、运行时 NullReference。禁止格式化成空格。
+[*.code]
+indent_style = tab
+indent_size = tab
+
+# C# 保持 4 空格
+[*.cs]
+indent_style = space
+indent_size = 4
+
+[*.{json,md}]
+indent_style = space
+indent_size = 2
